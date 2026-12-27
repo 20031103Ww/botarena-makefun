@@ -1,0 +1,68 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>BotArena</title>
+<style>body{font-family:system-ui;background:#0b1020;color:#e8ecff;margin:24px}button,select,input{background:#1b2447;color:#fff;border:1px solid #445;padding:8px;border-radius:8px}table{border-collapse:collapse}td,th{border:1px solid #445;padding:6px 10px}.card{background:#141b36;padding:16px;border-radius:12px;margin:12px 0}nav button{margin-right:8px}</style></head>
+<body><h1>BotArena</h1><p>Sealed-bid delivery duels · deterministic replay · seed <b id="seedShow"></b> · log hash <b id="hashShow"></b></p>
+<nav><button onclick="show('arena')">Arena</button><button onclick="show('replay')">Replay</button><button onclick="show('board')">Leaderboard</button><button onclick="show('compare')">Version comparison</button><button onclick="show('dev')">Developer</button></nav>
+<section id="arena" class="card"><label>Bot A <select id="botA"></select></label> <label>Bot B <select id="botB"></select></label> <label>Seed <input id="seed" value="42" size="6"></label>
+<button onclick="start()">Play duel</button><button onclick="step(-1)">◀ Step back</button><button onclick="step(1)">Step forward ▶</button><button id="playBtn" onclick="togglePlay()">Pause</button>
+<div id="duel"></div></section>
+<section id="replay" class="card" hidden><h2>Replay</h2><div id="replayDiv"></div></section>
+<section id="board" class="card" hidden><h2>Leaderboard (round-robin, both seats)</h2><div id="boardDiv"></div></section>
+<section id="compare" class="card" hidden><h2>Version comparison: Taktik v1 vs v2</h2><div id="cmpDiv"></div></section>
+<section id="dev" class="card" hidden><h2>Developer</h2><p>A bot is a JS function <code>bid(state) -&gt; integer | null</code>. State: {order:{size,ceiling}, capacityLeft, ordersLeft, score, seat}. Valid bid: &gt; 3×size, ≤ ceiling, size ≤ capacityLeft. Lowest valid bid wins; seat A wins ties in leg 1, seats swap in leg 2.</p>
+<button onclick="exportLog()">Export duel log JSON</button> <input type="file" id="imp" onchange="importLog(event)"><pre id="devOut"></pre></section>
+<script>
+// Seeded RNG (mulberry32) — deterministic
+function rng(seed){let a=seed>>>0;return()=>{a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}}
+function orders(seed){const r=rng(seed);return Array.from({length:30},()=>{const size=1+Math.floor(r()*5);const ceiling=Math.max(3*size+1,8+Math.floor(r()*21));return{size,ceiling:Math.min(28,ceiling)}})}
+const BOTS={
+ Sprint:s=>s.order.size<=s.capacityLeft?Math.min(s.order.ceiling,3*s.order.size+1):null,
+ Marge:s=>{const b=Math.floor(s.order.ceiling*0.85);return s.order.size<=s.capacityLeft&&b>3*s.order.size?b:null},
+ Taktik:s=>{if(s.order.size>s.capacityLeft)return null;const ratio=s.capacityLeft/(s.ordersLeft*3);const b=ratio>1?3*s.order.size+1:Math.floor(s.order.ceiling*0.7);return b>3*s.order.size&&b<=s.order.ceiling?b:null},
+ "Taktik-v2":s=>{if(s.order.size>s.capacityLeft)return null;const b=s.ordersLeft<=5?3*s.order.size+1:Math.floor(s.order.ceiling*0.6);return b>3*s.order.size&&b<=s.order.ceiling?b:null},
+ "Zufall-fix":s=>{if(s.order.size>s.capacityLeft)return null;const r=rng(s.seed*1000+s.index*17+s.seat)();const lo=3*s.order.size+1;return lo+Math.floor(r*(s.order.ceiling-lo+1))}};
+function leg(botA,botB,seed,swap){
+ const os=orders(seed);let cap=[24,24],score=[0,0],log=[];
+ const bots=swap?[botB,botA]:[botA,botB];
+ os.forEach((o,i)=>{
+  const bids=bots.map((name,seat)=>{const b=BOTS[name]({order:o,capacityLeft:cap[seat],ordersLeft:30-i,score:score[seat],seat,seed,index:i});
+   return (Number.isInteger(b)&&b>3*o.size&&b<=o.ceiling&&o.size<=cap[seat])?b:null});
+  let winner=-1,why="both passed/invalid";
+  if(bids[0]!=null&&bids[1]!=null){winner=bids[0]<=bids[1]?0:1;why=bids[0]===bids[1]?"tie → seat priority":"lowest valid bid"}
+  else if(bids[0]!=null){winner=0;why="only valid bid"}else if(bids[1]!=null){winner=1;why="only valid bid"}
+  if(winner>=0){cap[winner]-=o.size;score[winner]+=bids[winner]-3*o.size}
+  log.push({i,size:o.size,ceiling:o.ceiling,bids,winner:winner<0?null:bots[winner],why,cap:[...cap],score:[...score]})});
+ return{bots,log,score}}
+function duel(a,b,seed){const l1=leg(a,b,seed,false),l2=leg(a,b,seed,true);
+ const totalA=l1.score[0]+l2.score[1],totalB=l1.score[1]+l2.score[0];
+ return{a,b,seed,legs:[l1,l2],totalA,totalB,result:totalA>totalB?a+" wins":totalB>totalA?b+" wins":"draw"}}
+function hash(obj){const s=JSON.stringify(obj);let h=5381;for(let i=0;i<s.length;i++)h=((h<<5)+h+s.charCodeAt(i))>>>0;return h.toString(16).padStart(8,"0")}
+let cur=null,pos=0,timer=null;
+const $=id=>document.getElementById(id);
+Object.keys(BOTS).forEach(n=>{$("botA").add(new Option(n));$("botB").add(new Option(n))});
+$("botA").value="Sprint";$("botB").value="Taktik";
+function show(id){["arena","replay","board","compare","dev"].forEach(x=>$(x).hidden=x!==id);if(id==="board")board();if(id==="compare")compare();if(id==="replay")render()}
+function start(){cur=duel($("botA").value,$("botB").value,parseInt($("seed").value)||0);pos=0;render();
+ clearInterval(timer);timer=setInterval(()=>{if(pos<60){pos++;render()}else clearInterval(timer)},400);$("playBtn").textContent="Pause"}
+function togglePlay(){if(timer){clearInterval(timer);timer=null;$("playBtn").textContent="Play"}else{timer=setInterval(()=>{if(pos<60){pos++;render()}else clearInterval(timer)},400);$("playBtn").textContent="Pause"}}
+function step(d){pos=Math.max(0,Math.min(60,pos+d));render()}
+function rows(upto){let h="<table><tr><th>Leg</th><th>#</th><th>Size</th><th>Ceiling</th><th>Bid A-seat</th><th>Bid B-seat</th><th>Winner</th><th>Why</th><th>Capacity</th><th>Score</th></tr>";
+ cur.legs.forEach((l,li)=>l.log.forEach((e,i)=>{if(li*30+i<upto)h+=`<tr><td>${li+1} (${l.bots.join(" vs ")})</td><td>${i+1}</td><td>${e.size}</td><td>${e.ceiling}</td><td>${e.bids[0]??"pass"}</td><td>${e.bids[1]??"pass"}</td><td>${e.winner??"—"}</td><td>${e.why}</td><td>${e.cap.join("/")}</td><td>${e.score.join("/")}</td></tr>`}));
+ return h+"</table>"}
+function render(){if(!cur)cur=duel("Sprint","Taktik",42);
+ $("seedShow").textContent=cur.seed;$("hashShow").textContent=hash(cur);
+ const head=`<p><b>${cur.a} vs ${cur.b}</b> · seed ${cur.seed} · hash ${hash(cur)} · totals ${cur.totalA}–${cur.totalB} · ${cur.result} · showing ${pos}/60 orders</p>`;
+ $("duel").innerHTML=head+rows(pos);$("replayDiv").innerHTML=head+rows(pos)}
+function board(){const names=Object.keys(BOTS).filter(n=>n!=="Taktik-v2");const st={};names.forEach(n=>st[n]={w:0,d:0,l:0,pts:0,score:0,games:0});
+ for(const a of names)for(const b of names)if(a!==b){const d=duel(a,b,7);st[a].games++;st[a].score+=d.totalA;
+  if(d.totalA>d.totalB){st[a].w++;st[a].pts+=3}else if(d.totalA===d.totalB){st[a].d++;st[a].pts+=1}else st[a].l++}
+ $("boardDiv").innerHTML="<table><tr><th>Bot</th><th>W</th><th>D</th><th>L</th><th>League pts</th><th>Avg score</th></tr>"+
+  names.sort((x,y)=>st[y].pts-st[x].pts).map(n=>`<tr><td>${n}</td><td>${st[n].w}</td><td>${st[n].d}</td><td>${st[n].l}</td><td>${st[n].pts}</td><td>${(st[n].score/st[n].games).toFixed(1)}</td></tr>`).join("")+"</table>"}
+function compare(){const opps=["Sprint","Marge","Zufall-fix"];let h="<table><tr><th>Opponent</th><th>Seed</th><th>v1 total</th><th>v2 total</th><th>Changed orders</th></tr>";
+ for(const o of opps)for(const seed of[1,42]){const d1=duel("Taktik",o,seed),d2=duel("Taktik-v2",o,seed);
+  const changed=[];d1.legs.forEach((l,li)=>l.log.forEach((e,i)=>{if(e.winner!==d2.legs[li].log[i].winner)changed.push(`L${li+1}#${i+1}`)}));
+  h+=`<tr><td>${o}</td><td>${seed}</td><td>${d1.totalA}</td><td>${d2.totalA}</td><td>${changed.join(", ")||"none"}</td></tr>`}
+ $("cmpDiv").innerHTML=h+"</table>"}
+function exportLog(){const blob=new Blob([JSON.stringify(cur,null,2)],{type:"application/json"});const a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download="botarena-duel.json";a.click()}
+function importLog(ev){ev.target.files[0].text().then(t=>{cur=JSON.parse(t);pos=60;render();$("devOut").textContent="Imported. Hash "+hash(cur)})}
+start();
+</script></body></html>
